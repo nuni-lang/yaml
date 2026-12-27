@@ -1,0 +1,37 @@
+module Yaml.Value exposing (Value(..), get)
+
+{-| What is in a text whose shape no type has. `Yaml.toValue` reads it and `Yaml.fromValue` writes it.
+
+@docs Value, get
+
+-}
+
+
+{-| The entries of a mapping are in the order of the text, each key once. A key that is a number or the like is its text, as `8080`.
+-}
+type Value
+    = Null
+    | Bool Bool
+    | Int Int
+    | Float Float
+    | String String
+    | List (List Value)
+    | Mapping (List ( String, Value ))
+
+
+{-| What is at the end of these keys, one in the other.
+
+    Yaml.toValue text |> Result.map (Value.get [ "services", "web", "image" ])
+
+-}
+get : List String -> Value -> Maybe Value
+get keys value =
+    case ( keys, value ) of
+        ( [], _ ) ->
+            Just value
+
+        ( key :: rest, Mapping entries ) ->
+            List.find (\( name, _ ) -> name == key) entries |> Maybe.andThen (\( _, inner ) -> get rest inner)
+
+        _ ->
+            Nothing

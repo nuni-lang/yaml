@@ -1,0 +1,656 @@
+module Yaml exposing
+    ( decode, decodeAll, encode, Error(..), errorToString
+    , toValue, toValues, fromValue
+    )
+
+{-| Texts in [YAML](https://yaml.org) 1.2, such as files of settings.
+
+    import Yaml
+
+    type alias Service =
+        { image : String, ports : List Int, command : Maybe String }
+
+    services : Result Yaml.Error (Dict String Service)
+    services =
+        Yaml.decode """
+    web:
+      image: nginx:1.10
+      ports: [80, 443]
+    """
+
+What a type looks like is as in JSON; see `Codec`. A plain text is what the type asks for: a `String` that is written as `1.10`, `no` or `2026-01-02`
+is that text, and never something else.
+
+@docs decode, decodeAll, encode, Error, errorToString
+
+
+# Of any shape
+
+@docs toValue, toValues, fromValue
+
+-}
+
+import Bytes
+import Codec exposing (Decode, Encode, Problem, Reader(..), Writer(..))
+import Yaml.Reading exposing (Wrong(..))
+import Yaml.Tree as Tree exposing (Tree(..))
+import Yaml.Value as Value exposing (Value)
+
+
+{-| The text is not YAML, or it is but not what the type looks like: then with the way to the place, such as `services.web.ports[1]`.
+-}
+type Error
+    = Malformed { line : Int, column : Int, reason : String }
+    | Mismatch { path : String, reason : String }
+
+
+{-| `line 3, column 8: a tab cannot indent: use spaces` or `web.ports[1]: expected an integer, but this is a string`
+-}
+errorToString : Error -> String
+errorToString error =
+    case error of
+        Malformed { line, column, reason } ->
+            "line " ++ String.fromInt line ++ ", column " ++ String.fromInt column ++ ": " ++ reason
+
+        Mismatch { path, reason } ->
+            if path == "" then
+                reason
+
+            else
+                path ++ ": " ++ reason
+
+
+{-| Read a text of one document. An empty one is nothing, as `null` is.
+-}
+decode : Decode a => String -> Result Error a
+decode text =
+    tree text |> Result.andThen typed
+
+
+{-| Read all documents of a text, which `---` divides.
+-}
+decodeAll : Decode a => String -> Result Error (List a)
+decodeAll text =
+    trees text |> Result.andThen (typedFrom [])
+
+
+typedFrom : Decode a => List a -> List Tree -> Result Error (List a)
+typedFrom before all =
+    case all of
+        [] ->
+            Ok before
+
+        one :: rest ->
+            typed one |> Result.andThen (\a -> typedFrom (List.push a before) rest)
+
+
+typed : Decode a => Tree -> Result Error a
+typed one =
+    Codec.decode (In one) |> Result.mapError mismatch
+
+
+mismatch : Problem -> Error
+mismatch problem =
+    case String.split ": " (Codec.problemToString problem) of
+        [ reason ] ->
+            Mismatch { path = "", reason }
+
+        path :: rest ->
+            Mismatch { path, reason = String.join ": " rest }
+
+        [] ->
+            Mismatch { path = "", reason = "" }
+
+
+{-| The text of a value.
+-}
+encode : Encode a => a -> String
+encode a =
+    case Codec.encode a (Stack []) of
+        Stack (One value :: _) ->
+            fromValue value
+
+        _ ->
+            ""
+
+
+{-| Read a text of one document, of any shape.
+-}
+toValue : String -> Result Error Value
+toValue text =
+    tree text |> Result.map Tree.toValue
+
+
+{-| Read all documents of a text.
+-}
+toValues : String -> Result Error (List Value)
+toValues text =
+    trees text |> Result.map (List.map Tree.toValue)
+
+
+tree : String -> Result Error Tree
+tree text =
+    trees text
+        |> Result.andThen
+            (\all ->
+                case all of
+                    [] ->
+                        Ok (Leaf Value.Null "")
+
+                    [ one ] ->
+                        Ok one
+
+                    _ ->
+                        Err (Mismatch { path = "", reason = "expected one document, but there are " ++ String.fromInt (List.length all) })
+            )
+
+
+trees : String -> Result Error (List Tree)
+trees text =
+    case Tree.trees text of
+        Ok all ->
+            Ok all
+
+        Err (Wrong at reason) ->
+            let
+                -- The reader changed the ends of lines too.
+                before =
+                    text |> String.replace "\r\n" "\n" |> String.replace "\r" "\n" |> Bytes.fromString |> Bytes.slice 0 at |> Bytes.toStringLossy |> String.split "\n"
+            in
+            Err
+                (Malformed
+                    { line = List.length before
+                    , column = 1 + String.length (List.last before |> Maybe.withDefault "")
+                    , reason
+                    }
+                )
+
+
+
+-- READING A TYPE
+
+
+type In
+    = In Tree
+
+
+expected : String -> Tree -> Result Problem a
+expected what found =
+    Err
+        (Codec.problem
+            ("expected "
+                ++ what
+                ++ ", but this is "
+                ++
+                    (case found of
+                        Leaf value _ ->
+                            case value of
+                                Value.Null ->
+                                    "nothing"
+
+                                Value.Bool True ->
+                                    "true"
+
+                                Value.Bool False ->
+                                    "false"
+
+                                Value.String _ ->
+                                    "a string"
+
+                                _ ->
+                                    "a number"
+
+                        Items _ ->
+                            "a list"
+
+                        Fields _ ->
+                            "a mapping"
+                    )
+            )
+        )
+
+
+instance Reader In where
+    readNull (In found) =
+        case found of
+            Leaf Value.Null _ ->
+                True
+
+            _ ->
+                False
+
+    readBool (In found) =
+        case found of
+            Leaf (Value.Bool b) _ ->
+                Ok b
+
+            _ ->
+                expected "true or false" found
+
+    readInt (In found) =
+        case found of
+            Leaf (Value.Int n) _ ->
+                Ok n
+
+            _ ->
+                expected "an integer" found
+
+    readFloat (In found) =
+        case found of
+            Leaf (Value.Float x) _ ->
+                Ok x
+
+            Leaf (Value.Int n) _ ->
+                Ok (toFloat n)
+
+            _ ->
+                expected "a number" found
+
+    readString (In found) =
+        case found of
+            Leaf Value.Null _ ->
+                expected "a string" found
+
+            Leaf _ text ->
+                Ok text
+
+            _ ->
+                expected "a string" found
+
+    foldItems f done (In found) =
+        case found of
+            Items items ->
+                foldItemsFrom f 0 items done
+
+            _ ->
+                expected "a list" found
+
+    foldFields f done (In found) =
+        case found of
+            Fields fields ->
+                foldFieldsFrom f fields done
+
+            _ ->
+                expected "a mapping" found
+
+    findField name (In found) =
+        case found of
+            Fields fields ->
+                List.find (\( key, _ ) -> key == name) fields |> Maybe.map (\( _, inner ) -> In inner)
+
+            _ ->
+                Nothing
+
+    readObject (In found) =
+        case found of
+            Fields _ ->
+                Ok ()
+
+            _ ->
+                expected "a mapping" found
+
+    onlyField (In found) =
+        case found of
+            Fields [ ( name, inner ) ] ->
+                Just ( name, In inner )
+
+            _ ->
+                Nothing
+
+    itemOf i count (In found) =
+        case found of
+            Items items ->
+                case List.get i items of
+                    Just item ->
+                        if List.length items == count then
+                            Ok (In item)
+
+                        else
+                            Err (Codec.problem ("expected " ++ String.fromInt count ++ " elements"))
+
+                    Nothing ->
+                        Err (Codec.problem ("expected " ++ String.fromInt count ++ " elements"))
+
+            _ ->
+                expected "a list" found
+
+
+foldItemsFrom : (Int -> In -> b -> Result Problem b) -> Int -> List Tree -> b -> Result Problem b
+foldItemsFrom f i items done =
+    case items of
+        [] ->
+            Ok done
+
+        item :: rest ->
+            case f i (In item) done of
+                Ok next ->
+                    foldItemsFrom f (i + 1) rest next
+
+                Err why ->
+                    Err why
+
+
+foldFieldsFrom : (String -> In -> b -> Result Problem b) -> List ( String, Tree ) -> b -> Result Problem b
+foldFieldsFrom f fields done =
+    case fields of
+        [] ->
+            Ok done
+
+        ( name, inner ) :: rest ->
+            case f name (In inner) done of
+                Ok next ->
+                    foldFieldsFrom f rest next
+
+                Err why ->
+                    Err why
+
+
+
+-- WRITING A TYPE
+
+
+{-| What is not finished, the innermost first.
+-}
+type Stack
+    = Stack (List Part)
+
+
+type Part
+    = One Value
+    | Several (List Value)
+    | Entries (List ( String, Value ))
+    | Name String
+
+
+put : Value -> Stack -> Stack
+put value (Stack parts) =
+    case parts of
+        (Several items) :: rest ->
+            Stack (Several (List.push value items) :: rest)
+
+        (Name name) :: (Entries entries) :: rest ->
+            Stack (Entries (List.push ( name, value ) entries) :: rest)
+
+        _ ->
+            Stack (One value :: parts)
+
+
+begin : Part -> Stack -> Stack
+begin part (Stack parts) =
+    Stack (part :: parts)
+
+
+end : Stack -> Stack
+end (Stack parts) =
+    case parts of
+        (Several items) :: rest ->
+            put (Value.List items) (Stack rest)
+
+        (Entries entries) :: rest ->
+            put (Value.Mapping entries) (Stack rest)
+
+        _ ->
+            Stack parts
+
+
+instance Writer Stack where
+    writeNull =
+        put Value.Null
+
+    writeBool b =
+        put (Value.Bool b)
+
+    writeInt n =
+        put (Value.Int n)
+
+    writeFloat x =
+        put (Value.Float x)
+
+    writeString s =
+        put (Value.String s)
+
+    startList _ =
+        begin (Several [])
+
+    nextItem _ stack =
+        stack
+
+    endList =
+        end
+
+    startObject _ =
+        begin (Entries [])
+
+    nextField _ name =
+        begin (Name name)
+
+    endObject =
+        end
+
+
+
+-- WRITING A TEXT
+
+
+{-| The text of a value, with lists and mappings in lines of their own.
+-}
+fromValue : Value -> String
+fromValue value =
+    case value of
+        Value.List (_ :: _) ->
+            write 0 True value ""
+
+        Value.Mapping (_ :: _) ->
+            write 0 True value ""
+
+        _ ->
+            write 2 True value ""
+
+
+{-| `isAtStart` is whether the first line is already indented, as after `- `.
+-}
+write : Int -> Bool -> Value -> String -> String
+write indent isAtStart value before =
+    case value of
+        Value.Null ->
+            before ++ "null\n"
+
+        Value.Bool b ->
+            before
+                ++
+                    (if b then
+                        "true\n"
+
+                     else
+                        "false\n"
+                    )
+
+        Value.Int n ->
+            before ++ String.fromInt n ++ "\n"
+
+        Value.Float x ->
+            before ++ floatText x ++ "\n"
+
+        Value.String text ->
+            if isForLines text then
+                writeLines indent text before
+
+            else
+                before ++ stringText text ++ "\n"
+
+        Value.List [] ->
+            before ++ "[]\n"
+
+        Value.List items ->
+            List.foldl
+                (\item ( isFirst, all ) ->
+                    ( False, write (indent + 2) True item (all ++ margin indent (isFirst && isAtStart) ++ "- ") )
+                )
+                ( True, before )
+                items
+                |> Tuple.second
+
+        Value.Mapping [] ->
+            before ++ "{}\n"
+
+        Value.Mapping entries ->
+            List.foldl
+                (\( key, inner ) ( isFirst, all ) ->
+                    let
+                        start =
+                            all ++ margin indent (isFirst && isAtStart) ++ stringText key ++ ":"
+                    in
+                    ( False
+                    , if isEmpty inner then
+                        write (indent + 2) True inner (start ++ " ")
+
+                      else
+                        write (indent + 2) False inner (start ++ "\n")
+                    )
+                )
+                ( True, before )
+                entries
+                |> Tuple.second
+
+
+margin : Int -> Bool -> String
+margin indent isThere =
+    if isThere then
+        ""
+
+    else
+        String.repeat indent " "
+
+
+{-| Whether it goes into the line of its key.
+-}
+isEmpty : Value -> Bool
+isEmpty value =
+    case value of
+        Value.List (_ :: _) ->
+            False
+
+        Value.Mapping (_ :: _) ->
+            False
+
+        _ ->
+            True
+
+
+floatText : Float -> String
+floatText x =
+    if isNaN x then
+        ".nan"
+
+    else if isInfinite x then
+        if x > 0 then
+            ".inf"
+
+        else
+            "-.inf"
+
+    else
+        let
+            text =
+                String.fromFloat x
+        in
+        if String.any (\c -> c == '.' || c == 'e') text then
+            text
+
+        else
+            text ++ ".0"
+
+
+{-| Texts of lines are written as they are, after a `|`, if that keeps all of them.
+-}
+isForLines : String -> Bool
+isForLines text =
+    String.contains "\n" text
+        && not (String.endsWith "\n\n" text || text == "\n")
+        &&
+            (case String.uncons text of
+                Just ( c, _ ) ->
+                    c /= ' ' && c /= '\t' && c /= '\n'
+
+                Nothing ->
+                    False
+            )
+        && String.all (\c -> c == '\n' || c == '\t' || isShown c) text
+
+
+writeLines : Int -> String -> String -> String
+writeLines indent text before =
+    let
+        ( sign, lines ) =
+            if String.endsWith "\n" text then
+                ( "|\n", String.split "\n" (String.dropRight 1 text) )
+
+            else
+                ( "|-\n", String.split "\n" text )
+    in
+    List.foldl
+        (\line all ->
+            if line == "" then
+                all ++ "\n"
+
+            else
+                all ++ margin indent False ++ line ++ "\n"
+        )
+        (before ++ sign)
+        lines
+
+
+{-| In quotes if it would be something else without them, or something else for a reader of YAML 1.1, to which `no` is false and `1:20` is 80.
+-}
+stringText : String -> String
+stringText text =
+    if isPlain text then
+        text
+
+    else
+        "\"" ++ String.foldl (\c before -> before ++ escaped c) "" text ++ "\""
+
+
+isPlain : String -> Bool
+isPlain text =
+    case String.uncons text of
+        Just ( c, _ ) ->
+            (Char.isAlpha c || c == '/' || c == '_' || c > '\u{00A0}')
+                && String.all isShown text
+                && not (String.contains ": " text || String.contains " #" text || String.endsWith ":" text || String.endsWith " " text)
+                && Tree.plain text
+                == Value.String text
+                && not (String.length text <= 3 && List.member (String.toLower text) [ "y", "n", "yes", "no", "on", "off" ])
+
+        Nothing ->
+            False
+
+
+isShown : Char -> Bool
+isShown c =
+    c >= ' ' && c < '\u{007F}' || c >= '\u{00A0}' && c /= '\u{2028}' && c /= '\u{2029}' && c /= '\u{FEFF}' && c /= '\u{FFFE}' && c /= '\u{FFFF}'
+
+
+escaped : Char -> String
+escaped c =
+    if c == '"' then
+        "\\\""
+
+    else if c == '\\' then
+        "\\\\"
+
+    else if c == '\n' then
+        "\\n"
+
+    else if c == '\t' then
+        "\\t"
+
+    else if isShown c then
+        String.fromChar c
+
+    else
+        let
+            code =
+                Char.toCode c
+        in
+        "\\u" ++ Bytes.toHex (Bytes.fromList [ code // 256, modBy 256 code ])

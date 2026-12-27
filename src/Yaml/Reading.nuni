@@ -1,0 +1,1543 @@
+module Yaml.Reading exposing (Content(..), Node, Wrong(..), documents)
+
+{-| Reads the text of [YAML 1.2.2](https://yaml.org/spec/1.2.2/) as it is written, with its tags, anchors and aliases. What they mean is for `Yaml`.
+-}
+
+import Bytes exposing (Bytes)
+
+
+type alias Node =
+    { at : Int, tag : String, anchor : String, content : Content }
+
+
+type Content
+    = Scalar Bool String -- Whether it is plain: then it may be a number or the like.
+    | Sequence (List Node)
+    | Mapping (List ( Node, Node ))
+    | Alias String
+
+
+{-| Where, and why.
+-}
+type Wrong
+    = Wrong Int String
+
+
+{-| Of one document: what the short forms of tags stand for.
+-}
+type alias Context =
+    { bytes : Bytes, handles : List ( String, String ) }
+
+
+{-| A place and where its line starts.
+-}
+type alias Cursor =
+    { at : Int, line : Int }
+
+
+{-| What comes after spaces, comments and ends of lines. `column` counts the spaces that indent it, so not all before it if there is a tab.
+-}
+type alias Gap =
+    { at : Int, line : Int, column : Int, isNew : Bool, hasTab : Bool }
+
+
+{-| A tag and an anchor.
+-}
+type alias Properties =
+    { tag : String, anchor : String }
+
+
+{-| Lists and mappings in each other.
+-}
+deepest : Int
+deepest =
+    500
+
+
+
+-- BYTES
+
+
+{-| 256 after the end.
+-}
+byteAt : Int -> Bytes -> Int
+byteAt i bytes =
+    Bytes.get i bytes |> Maybe.withDefault 256
+
+
+part : Int -> Int -> Bytes -> String
+part from to bytes =
+    Bytes.toStringLossy (Bytes.slice from to bytes)
+
+
+{-| A space, a tab, or an end.
+-}
+isSpace : Int -> Bool
+isSpace byte =
+    byte == 32 || byte == 9 || byte == 10 || byte == 256
+
+
+isBlank : Int -> Bool
+isBlank byte =
+    byte == 32 || byte == 9
+
+
+{-| One of `,[]{}`
+-}
+isFlow : Int -> Bool
+isFlow byte =
+    byte == 44 || byte == 91 || byte == 93 || byte == 123 || byte == 125
+
+
+{-| `- `, `? ` or `: `
+-}
+isSign : Int -> Int -> Bytes -> Bool
+isSign byte at bytes =
+    byteAt at bytes == byte && isSpace (byteAt (at + 1) bytes)
+
+
+lineEnd : Int -> Bytes -> Int
+lineEnd at bytes =
+    Bytes.indexOf feed at bytes |> Maybe.withDefault (Bytes.width bytes)
+
+
+feed : Bytes
+feed =
+    Bytes.fromString "\n"
+
+
+overBlanks : Int -> Bytes -> Int
+overBlanks at bytes =
+    if isBlank (byteAt at bytes) then
+        overBlanks (at + 1) bytes
+
+    else
+        at
+
+
+overSpaces : Int -> Bytes -> Int
+overSpaces at bytes =
+    if byteAt at bytes == 32 then
+        overSpaces (at + 1) bytes
+
+    else
+        at
+
+
+{-| Without the spaces and tabs before `end`.
+-}
+beforeBlanks : Int -> Int -> Bytes -> Int
+beforeBlanks start end bytes =
+    if end > start && isBlank (byteAt (end - 1) bytes) then
+        beforeBlanks start (end - 1) bytes
+
+    else
+        end
+
+
+gapAfter : Bytes -> Cursor -> Gap
+gapAfter bytes { at, line } =
+    gapFrom bytes at line (at == line) False (at == line)
+
+
+gapFrom : Bytes -> Int -> Int -> Bool -> Bool -> Bool -> Gap
+gapFrom bytes at line isNew hasTab isApart =
+    case byteAt at bytes of
+        32 ->
+            gapFrom bytes (at + 1) line isNew hasTab True
+
+        9 ->
+            gapFrom bytes (at + 1) line isNew True True
+
+        10 ->
+            gapFrom bytes (at + 1) (at + 1) True False True
+
+        35 ->
+            if isApart then
+                gapFrom bytes (lineEnd at bytes) line isNew hasTab True
+
+            else
+                { at, line, column = at - line, isNew, hasTab }
+
+        _ ->
+            { at
+            , line
+            , column =
+                if hasTab && isNew then
+                    overSpaces line bytes - line
+
+                else
+                    at - line
+            , isNew
+            , hasTab
+            }
+
+
+{-| At the end of a document: of the text, or before `---` or `...`.
+-}
+isEnd : Bytes -> Gap -> Bool
+isEnd bytes gap =
+    byteAt gap.at bytes == 256 || isMarker gap.at gap.line bytes
+
+
+isMarker : Int -> Int -> Bytes -> Bool
+isMarker at line bytes =
+    at == line && (isThree 45 at bytes || isThree 46 at bytes)
+
+
+isThree : Int -> Int -> Bytes -> Bool
+isThree byte at bytes =
+    byteAt at bytes == byte && byteAt (at + 1) bytes == byte && byteAt (at + 2) bytes == byte && isSpace (byteAt (at + 3) bytes)
+
+
+
+-- DOCUMENTS
+
+
+documents : String -> Result Wrong (List Node)
+documents text =
+    let
+        bytes =
+            Bytes.fromString
+                (if String.contains "\r" text then
+                    text |> String.replace "\r\n" "\n" |> String.replace "\r" "\n"
+
+                 else
+                    text
+                )
+    in
+    documentsFrom bytes True [] { at = 0, line = 0 }
+
+
+documentsFrom : Bytes -> Bool -> List Node -> Cursor -> Result Wrong (List Node)
+documentsFrom bytes isFree before cursor =
+    let
+        gap =
+            gapAfter bytes (withoutMark bytes cursor)
+    in
+    if byteAt gap.at bytes == 256 then
+        Ok before
+
+    else if isMarker gap.at gap.line bytes && byteAt gap.at bytes == 46 then
+        do
+            next <- ended bytes gap
+            documentsFrom bytes True before next
+
+    else if isFree && gap.at == gap.line && byteAt gap.at bytes == 37 then
+        do
+            ( handles, start ) <- directives bytes [] False { at = gap.at, line = gap.line }
+            document { bytes, handles } before start
+
+    else
+        document { bytes, handles = [] } before { at = gap.line, line = gap.line }
+
+
+{-| Nothing else may be in the line of a `...`.
+-}
+ended : Bytes -> Gap -> Result Wrong Cursor
+ended bytes { at, line } =
+    let
+        gap =
+            gapAfter bytes { at = at + 3, line }
+    in
+    if gap.isNew || byteAt gap.at bytes == 256 then
+        Ok { at = gap.line, line = gap.line }
+
+    else
+        Err (Wrong gap.at "nothing else can be in the line of a `...`")
+
+
+{-| The mark that some programs put before a text.
+-}
+withoutMark : Bytes -> Cursor -> Cursor
+withoutMark bytes cursor =
+    if byteAt cursor.at bytes == 0xEF && byteAt (cursor.at + 1) bytes == 0xBB && byteAt (cursor.at + 2) bytes == 0xBF then
+        { at = cursor.at + 3, line = cursor.at + 3 }
+
+    else
+        cursor
+
+
+document : Context -> List Node -> Cursor -> Result Wrong (List Node)
+document context before start =
+    let
+        bytes =
+            context.bytes
+
+        inner =
+            if isThree 45 start.at bytes && start.at == start.line then
+                { start | at = start.at + 3 }
+
+            else
+                start
+    in
+    do
+        ( node, cursor ) <- blockNode context 0 -1 False False inner
+        let
+            gap =
+                gapAfter bytes cursor
+        if isMarker gap.at gap.line bytes && byteAt gap.at bytes == 46 then
+            do
+                next <- ended bytes gap
+                documentsFrom bytes True (List.push node before) next
+
+        else if isEnd bytes gap then
+            documentsFrom bytes False (List.push node before) { at = gap.at, line = gap.line }
+
+        else
+            Err (Wrong gap.at (unexpected gap))
+
+
+unexpected : Gap -> String
+unexpected gap =
+    if gap.isNew then
+        "this does not belong to what is before: is it indented right?"
+
+    else
+        "expected the end of the line"
+
+
+{-| The lines that begin with `%`, up to the `---` that has to be after them.
+-}
+directives : Bytes -> List ( String, String ) -> Bool -> Cursor -> Result Wrong ( List ( String, String ), Cursor )
+directives bytes handles hasVersion cursor =
+    let
+        gap =
+            gapAfter bytes cursor
+
+        end =
+            lineEnd gap.at bytes
+
+        next =
+            { at = min (end + 1) (Bytes.width bytes), line = min (end + 1) (Bytes.width bytes) }
+
+        words () =
+            part gap.at end bytes |> String.replace "\t" " " |> String.split " " |> List.filter ((/=) "") |> List.takeWhile (\word -> not (String.startsWith "#" word))
+    in
+    if gap.at == gap.line && isThree 45 gap.at bytes then
+        Ok ( handles, { at = gap.at, line = gap.line } )
+
+    else if gap.at /= gap.line || byteAt gap.at bytes /= 37 then
+        Err (Wrong gap.at "expected `---` after the lines with `%`")
+
+    else
+        case words () of
+            "%YAML" :: rest ->
+                case rest of
+                    [ version ] ->
+                        if hasVersion then
+                            Err (Wrong gap.at "a second `%YAML`")
+
+                        else if String.startsWith "1." version && String.all Char.isDigit (String.dropLeft 2 version) then
+                            directives bytes handles True next
+
+                        else
+                            Err (Wrong gap.at "only YAML 1 can be read")
+
+                    _ ->
+                        Err (Wrong gap.at "expected one version after `%YAML`")
+
+            "%TAG" :: rest ->
+                case rest of
+                    [ handle, prefix ] ->
+                        if List.length handles == 100 then
+                            Err (Wrong gap.at "too many `%TAG`")
+
+                        else if List.any (\( known, _ ) -> known == handle) handles then
+                            Err (Wrong gap.at ("a second `%TAG` for " ++ handle))
+
+                        else
+                            directives bytes (List.push ( handle, prefix ) handles) hasVersion next
+
+                    _ ->
+                        Err (Wrong gap.at "expected a handle and a prefix after `%TAG`")
+
+            _ ->
+                directives bytes handles hasVersion next
+
+
+
+-- BLOCKS
+
+
+empty : Int -> Properties -> Node
+empty at { tag, anchor } =
+    { at, tag, anchor, content = Scalar True "" }
+
+
+none : Properties
+none =
+    { tag = "", anchor = "" }
+
+
+{-| What comes after a sign or at the start, if it is indented by more than `n`. `canBegin` is whether a list or mapping may begin in the same line, and
+`isInMap` whether a list may be as far to the left as what it is in.
+-}
+blockNode : Context -> Int -> Int -> Bool -> Bool -> Cursor -> Result Wrong ( Node, Cursor )
+blockNode context depth n canBegin isInMap cursor =
+    let
+        gap =
+            gapAfter context.bytes cursor
+    in
+    if depth > deepest then
+        Err (Wrong cursor.at "too many lists and mappings in each other")
+
+    else if isOutside context.bytes n isInMap gap then
+        Ok ( empty cursor.at none, cursor )
+
+    else
+        content context depth n (canBegin || gap.isNew) isInMap none gap
+
+
+isOutside : Bytes -> Int -> Bool -> Gap -> Bool
+isOutside bytes n isInMap gap =
+    isEnd bytes gap || gap.isNew && gap.column <= n && not (isInMap && gap.column == n && isSign 45 gap.at bytes)
+
+
+{-| `outer` are the properties from a line before.
+-}
+content : Context -> Int -> Int -> Bool -> Bool -> Properties -> Gap -> Result Wrong ( Node, Cursor )
+content context depth n canBegin isInMap outer gap =
+    let
+        bytes =
+            context.bytes
+    in
+    do
+        ( inner, end ) <- properties context none gap.at
+        let
+            next =
+                if end == gap.at then
+                    gap
+
+                else
+                    gapAfter bytes { at = end, line = gap.line }
+        if end /= gap.at && (next.isNew || byteAt next.at bytes == 256) then
+            do
+                both <- joined outer inner gap.at
+                if isOutside bytes n isInMap next then
+                    Ok ( empty gap.at both, { at = end, line = gap.line } )
+
+                else
+                    content context depth n True isInMap both next
+
+        else
+            begun context depth n canBegin outer inner gap next
+
+
+{-| `gap` is where it begins, and `at` what is after its own properties.
+-}
+begun : Context -> Int -> Int -> Bool -> Properties -> Properties -> Gap -> Gap -> Result Wrong ( Node, Cursor )
+begun context depth n canBegin outer inner gap next =
+    let
+        bytes =
+            context.bytes
+
+        byte =
+            byteAt next.at bytes
+
+        column =
+            gap.at - gap.line
+
+        begin () =
+            if not canBegin then
+                Err (Wrong gap.at "a list or mapping has to begin in a line of its own here")
+
+            else if gap.hasTab then
+                Err (Wrong gap.at "a tab cannot indent: use spaces")
+
+            else
+                Ok ()
+
+        whole result =
+            Result.map (\( inside, cursor ) -> ( { at = gap.at, tag = outer.tag, anchor = outer.anchor, content = inside }, cursor )) result
+    in
+    if isSign 45 next.at bytes || isSign 63 next.at bytes then
+        if inner /= none then
+            Err (Wrong next.at "a tag or anchor of a list or mapping has to be in the line before")
+
+        else
+            do
+                _ <- begin ()
+                whole
+                    (if byte == 45 then
+                        sequence context (depth + 1) column [] gap
+
+                     else
+                        mapping context (depth + 1) column [] gap
+                    )
+
+    else if byte == 124 || byte == 62 then
+        do
+            both <- joined outer inner next.at
+            ( text, cursor ) <- blockScalar bytes n (byte == 62) next
+            Ok ( { at = gap.at, tag = both.tag, anchor = both.anchor, content = Scalar False text }, cursor )
+
+    else
+        do
+            ( key, end ) <- keyLine context depth n inner gap next
+            if isSign 58 (overBlanks end.at bytes) bytes then
+                if end.line /= gap.line then
+                    Err (Wrong gap.at "a key has to be in one line, or after `? `")
+
+                else
+                    do
+                        _ <- begin ()
+                        whole (valueOf context (depth + 1) column [] key { end | at = overBlanks end.at bytes + 1 })
+
+            else
+                do
+                    both <- joined outer inner next.at
+                    ( inside, cursor ) <- goingOn bytes n key.content end
+                    if both /= none && isAlias inside then
+                        Err (Wrong gap.at "an alias has no tag or anchor of its own")
+
+                    else
+                        Ok ( { at = gap.at, tag = both.tag, anchor = both.anchor, content = inside }, cursor )
+
+
+isAlias : Content -> Bool
+isAlias inside =
+    case inside of
+        Alias _ ->
+            True
+
+        _ ->
+            False
+
+
+joined : Properties -> Properties -> Int -> Result Wrong Properties
+joined outer inner at =
+    if outer.tag /= "" && inner.tag /= "" || outer.anchor /= "" && inner.anchor /= "" then
+        Err (Wrong at "a second tag or anchor for the same")
+
+    else
+        Ok { tag = outer.tag ++ inner.tag, anchor = outer.anchor ++ inner.anchor }
+
+
+{-| What may be a key: of a plain text only what is in this line.
+-}
+keyLine : Context -> Int -> Int -> Properties -> Gap -> Gap -> Result Wrong ( Node, Cursor )
+keyLine context depth n inner gap next =
+    let
+        bytes =
+            context.bytes
+
+        node inside =
+            { at = gap.at, tag = inner.tag, anchor = inner.anchor, content = inside }
+    in
+    if isSign 58 next.at bytes then
+        Ok ( node (Scalar True ""), { at = next.at, line = next.line } )
+
+    else if isPlainStart False next.at bytes then
+        let
+            end =
+                plainEnd False next.at bytes
+        in
+        Ok ( node (Scalar True (part next.at end bytes)), { at = end, line = next.line } )
+
+    else if inner /= none && byteAt next.at bytes == 42 then
+        Err (Wrong gap.at "an alias has no tag or anchor of its own")
+
+    else
+        flowContent context depth n next
+            |> Result.map (\( inside, cursor ) -> ( node inside, cursor ))
+
+
+{-| The next lines of a plain text.
+-}
+goingOn : Bytes -> Int -> Content -> Cursor -> Result Wrong ( Content, Cursor )
+goingOn bytes n inside end =
+    case inside of
+        Scalar True text ->
+            let
+                ( all, cursor ) =
+                    plainLines bytes n False text end
+            in
+            if isSign 58 (overBlanks cursor.at bytes) bytes then
+                Err (Wrong cursor.line "a key has to be in one line, or this is not indented right")
+
+            else
+                Ok ( Scalar True all, cursor )
+
+        _ ->
+            Ok ( inside, end )
+
+
+sequence : Context -> Int -> Int -> List Node -> Gap -> Result Wrong ( Content, Cursor )
+sequence context depth column items gap =
+    do
+        ( item, cursor ) <- blockNode context depth column True False { at = gap.at + 1, line = gap.line }
+        let
+            all =
+                List.push item items
+        more <- another context.bytes column cursor
+        case more of
+            Just next ->
+                if isSign 45 next.at context.bytes then
+                    sequence context depth column all next
+
+                else
+                    Ok ( Sequence all, cursor )
+
+            Nothing ->
+                Ok ( Sequence all, cursor )
+
+
+{-| What comes next in the same column.
+-}
+another : Bytes -> Int -> Cursor -> Result Wrong (Maybe Gap)
+another bytes column cursor =
+    let
+        gap =
+            gapAfter bytes cursor
+    in
+    if isEnd bytes gap || gap.isNew && gap.column < column then
+        Ok Nothing
+
+    else if not gap.isNew || gap.column > column then
+        Err (Wrong gap.at (unexpected gap))
+
+    else if gap.hasTab then
+        Err (Wrong gap.at "a tab cannot indent: use spaces")
+
+    else
+        Ok (Just gap)
+
+
+mapping : Context -> Int -> Int -> List ( Node, Node ) -> Gap -> Result Wrong ( Content, Cursor )
+mapping context depth column entries gap =
+    let
+        bytes =
+            context.bytes
+    in
+    if isSign 63 gap.at bytes then
+        do
+            ( key, cursor ) <- blockNode context depth column True True { at = gap.at + 1, line = gap.line }
+            more <- another bytes column cursor
+            case more of
+                Just next ->
+                    if isSign 58 next.at bytes then
+                        do
+                            ( value, end ) <- blockNode context depth column True True { at = next.at + 1, line = next.line }
+                            entriesAfter context depth column (List.push ( key, value ) entries) end
+
+                    else
+                        mapping context depth column (List.push ( key, empty cursor.at none ) entries) next
+
+                Nothing ->
+                    Ok ( Mapping (List.push ( key, empty cursor.at none ) entries), cursor )
+
+    else if isSign 45 gap.at bytes then
+        Err (Wrong gap.at "expected a key, but this is an element of a list")
+
+    else
+        do
+            ( inner, start ) <- properties context none gap.at
+            ( key, end ) <- keyLine context depth column inner gap (if start == gap.at then gap else gapAfter bytes { at = start, line = gap.line })
+            let
+                colon =
+                    overBlanks end.at bytes
+            if isSign 58 colon bytes && end.line == gap.line then
+                valueOf context depth column entries key { end | at = colon + 1 }
+
+            else
+                Err (Wrong end.at "expected `: ` after a key")
+
+
+{-| The value of a key, from after its `:` on, and all entries after it.
+-}
+valueOf : Context -> Int -> Int -> List ( Node, Node ) -> Node -> Cursor -> Result Wrong ( Content, Cursor )
+valueOf context depth column entries key start =
+    do
+        ( value, cursor ) <- blockNode context depth column False True start
+        entriesAfter context depth column (List.push ( key, value ) entries) cursor
+
+
+entriesAfter : Context -> Int -> Int -> List ( Node, Node ) -> Cursor -> Result Wrong ( Content, Cursor )
+entriesAfter context depth column entries cursor =
+    do
+        more <- another context.bytes column cursor
+        case more of
+            Just next ->
+                mapping context depth column entries next
+
+            Nothing ->
+                Ok ( Mapping entries, cursor )
+
+
+
+-- TAGS AND ANCHORS
+
+
+{-| Those at a place, and where they end.
+-}
+properties : Context -> Properties -> Int -> Result Wrong ( Properties, Int )
+properties context before at =
+    let
+        bytes =
+            context.bytes
+
+        end =
+            wordEnd at bytes
+
+        next result =
+            if not (isSpace (byteAt end bytes) || isFlow (byteAt end bytes)) then
+                Err (Wrong end "expected a space")
+
+            else
+                do
+                    all <- result
+                    ( more, last ) <- properties context all (overBlanks end bytes)
+                    Ok
+                        ( more
+                        , if last == overBlanks end bytes then
+                            end
+
+                          else
+                            last
+                        )
+    in
+    case byteAt at bytes of
+        38 ->
+            if before.anchor /= "" then
+                Err (Wrong at "a second anchor for the same")
+
+            else if end == at + 1 then
+                Err (Wrong at "expected a name after `&`")
+
+            else
+                next (Ok { before | anchor = part (at + 1) end bytes })
+
+        33 ->
+            if before.tag /= "" then
+                Err (Wrong at "a second tag for the same")
+
+            else if byteAt (at + 1) bytes == 60 then
+                case Bytes.indexOf (Bytes.fromString ">") at bytes of
+                    Just last ->
+                        if last < lineEnd at bytes && isSpace (byteAt (last + 1) bytes) then
+                            Ok ( { before | tag = part (at + 2) last bytes }, last + 1 )
+                                |> Result.andThen (\( all, stop ) -> after context all stop)
+
+                        else
+                            Err (Wrong at "expected `>` after a tag")
+
+                    Nothing ->
+                        Err (Wrong at "expected `>` after a tag")
+
+            else
+                next (tagOf context at (part at end bytes) |> Result.map (\tag -> { before | tag }))
+
+        _ ->
+            Ok ( before, at )
+
+
+after : Context -> Properties -> Int -> Result Wrong ( Properties, Int )
+after context all stop =
+    do
+        ( more, last ) <- properties context all (overBlanks stop context.bytes)
+        Ok
+            ( more
+            , if last == overBlanks stop context.bytes then
+                stop
+
+              else
+                last
+            )
+
+
+wordEnd : Int -> Bytes -> Int
+wordEnd at bytes =
+    Bytes.indexOfAny wordEnds at bytes |> Maybe.withDefault (Bytes.width bytes)
+
+
+wordEnds : Bytes
+wordEnds =
+    Bytes.fromString " \t\n,[]{}"
+
+
+{-| `!!int` is `tag:yaml.org,2002:int`, unless `%TAG` says something else.
+-}
+tagOf : Context -> Int -> String -> Result Wrong String
+tagOf context at text =
+    let
+        ( handle, name ) =
+            case String.split "!" text of
+                [ "", suffix ] ->
+                    ( "!", suffix )
+
+                "" :: middle :: rest ->
+                    ( "!" ++ middle ++ "!", String.join "!" rest )
+
+                _ ->
+                    ( "!", text )
+
+        prefix =
+            case List.find (\( known, _ ) -> known == handle) context.handles of
+                Just ( _, found ) ->
+                    Just found
+
+                Nothing ->
+                    if handle == "!" then
+                        Just "!"
+
+                    else if handle == "!!" then
+                        Just "tag:yaml.org,2002:"
+
+                    else
+                        Nothing
+    in
+    case prefix of
+        Nothing ->
+            Err (Wrong at ("no `%TAG` says what " ++ handle ++ " is"))
+
+        Just found ->
+            if name == "" && handle /= "!" then
+                Err (Wrong at "expected a name after the `!`")
+
+            else if name == "" then
+                Ok "!"
+
+            else
+                Ok (found ++ unescaped name)
+
+
+{-| With the characters that `%21` and the like stand for.
+-}
+unescaped : String -> String
+unescaped name =
+    case String.split "%" name of
+        first :: rest ->
+            if List.isEmpty rest then
+                name
+
+            else
+                rest
+                    |> List.map
+                        (\piece ->
+                            case Bytes.fromHex (String.left 2 piece) of
+                                Just byte ->
+                                    Bytes.append byte (Bytes.fromString (String.dropLeft 2 piece))
+
+                                Nothing ->
+                                    Bytes.fromString ("%" ++ piece)
+                        )
+                    |> List.foldl (\piece before -> Bytes.append before piece) (Bytes.fromString first)
+                    |> Bytes.toStringLossy
+
+        [] ->
+            name
+
+
+
+-- PLAIN TEXTS
+
+
+isPlainStart : Bool -> Int -> Bytes -> Bool
+isPlainStart isInFlow at bytes =
+    let
+        byte =
+            byteAt at bytes
+
+        next =
+            byteAt (at + 1) bytes
+    in
+    if byte == 45 || byte == 63 || byte == 58 then
+        not (isSpace next || isInFlow && isFlow next)
+
+    else
+        not (isSpace byte || isFlow byte || byte == 35 || byte == 38 || byte == 42 || byte == 33 || byte == 124 || byte == 62 || byte == 39 || byte == 34 || byte == 37 || byte == 64 || byte == 96)
+
+
+{-| Where the text in this line ends: before `: `, ` #` and, in brackets, also before `,` and brackets.
+-}
+plainEnd : Bool -> Int -> Bytes -> Int
+plainEnd isInFlow start bytes =
+    beforeBlanks start (plainStop isInFlow start start bytes) bytes
+
+
+plainStop : Bool -> Int -> Int -> Bytes -> Int
+plainStop isInFlow start at bytes =
+    case Bytes.indexOfAny (if isInFlow then flowStops else stops) at bytes of
+        Nothing ->
+            Bytes.width bytes
+
+        Just stop ->
+            let
+                next =
+                    byteAt (stop + 1) bytes
+            in
+            case byteAt stop bytes of
+                58 ->
+                    if isSpace next || isInFlow && isFlow next then
+                        stop
+
+                    else
+                        plainStop isInFlow start (stop + 1) bytes
+
+                35 ->
+                    if stop > start && isBlank (byteAt (stop - 1) bytes) then
+                        stop
+
+                    else
+                        plainStop isInFlow start (stop + 1) bytes
+
+                _ ->
+                    stop
+
+
+stops : Bytes
+stops =
+    Bytes.fromString ":#\n"
+
+
+flowStops : Bytes
+flowStops =
+    Bytes.fromString ":#\n,[]{}"
+
+
+{-| With the lines after it that are indented by more than `n`. An end of a line is a space, unless there are empty lines.
+-}
+plainLines : Bytes -> Int -> Bool -> String -> Cursor -> ( String, Cursor )
+plainLines bytes n isInFlow text cursor =
+    if byteAt (overBlanks cursor.at bytes) bytes /= 10 then
+        ( text, cursor )
+
+    else
+        let
+            ( breaks, next ) =
+                nextLine bytes 0 (overBlanks cursor.at bytes)
+
+            start =
+                overBlanks next bytes
+
+            end =
+                plainEnd isInFlow start bytes
+        in
+        if byteAt start bytes == 256 || byteAt start bytes == 35 || isMarker next next bytes || overSpaces next bytes - next <= n || end == start then
+            ( text, cursor )
+
+        else
+            plainLines bytes n isInFlow (text ++ fold breaks ++ part start end bytes) { at = end, line = next }
+
+
+{-| From an end of a line, how many empty lines come, and where the next one with something in it starts.
+-}
+nextLine : Bytes -> Int -> Int -> ( Int, Int )
+nextLine bytes breaks at =
+    let
+        end =
+            overBlanks (at + 1) bytes
+    in
+    if byteAt end bytes == 10 then
+        nextLine bytes (breaks + 1) end
+
+    else
+        ( breaks, at + 1 )
+
+
+fold : Int -> String
+fold breaks =
+    if breaks == 0 then
+        " "
+
+    else
+        String.repeat breaks "\n"
+
+
+
+-- TEXTS IN QUOTES
+
+
+single : Bytes -> Int -> Int -> String -> Cursor -> Result Wrong ( String, Cursor )
+single bytes n start before cursor =
+    case Bytes.indexOfAny singleStops cursor.at bytes of
+        Nothing ->
+            Err (Wrong start "this `'` has no end")
+
+        Just stop ->
+            if byteAt stop bytes == 10 then
+                do
+                    ( space, next ) <- folded bytes n start stop
+                    single bytes n start (before ++ part cursor.at (beforeBlanks cursor.at stop bytes) bytes ++ space) next
+
+            else if byteAt (stop + 1) bytes == 39 then
+                single bytes n start (before ++ part cursor.at (stop + 1) bytes) { cursor | at = stop + 2 }
+
+            else
+                Ok ( before ++ part cursor.at stop bytes, { cursor | at = stop + 1 } )
+
+
+singleStops : Bytes
+singleStops =
+    Bytes.fromString "'\n"
+
+
+{-| What an end of a line in quotes means, and where the text goes on.
+-}
+folded : Bytes -> Int -> Int -> Int -> Result Wrong ( String, Cursor )
+folded bytes n start stop =
+    let
+        ( breaks, next ) =
+            nextLine bytes 0 stop
+    in
+    if isMarker next next bytes then
+        Err (Wrong start "this has no end before the document ends")
+
+    else if overSpaces next bytes - next <= n && byteAt (overBlanks next bytes) bytes /= 256 then
+        Err (Wrong next "this line belongs to a text in quotes and has to be indented more")
+
+    else
+        Ok ( fold breaks, { at = overBlanks next bytes, line = next } )
+
+
+double : Bytes -> Int -> Int -> String -> Cursor -> Result Wrong ( String, Cursor )
+double bytes n start before cursor =
+    case Bytes.indexOfAny doubleStops cursor.at bytes of
+        Nothing ->
+            Err (Wrong start "this `\"` has no end")
+
+        Just stop ->
+            case byteAt stop bytes of
+                34 ->
+                    Ok ( before ++ part cursor.at stop bytes, { cursor | at = stop + 1 } )
+
+                10 ->
+                    do
+                        ( space, next ) <- folded bytes n start stop
+                        double bytes n start (before ++ part cursor.at (beforeBlanks cursor.at stop bytes) bytes ++ space) next
+
+                _ ->
+                    if byteAt (stop + 1) bytes == 10 then
+                        do
+                            ( space, next ) <- folded bytes n start (stop + 1)
+                            double bytes
+                                n
+                                start
+                                (before
+                                    ++ part cursor.at stop bytes
+                                    ++
+                                        (if space == " " then
+                                            ""
+
+                                         else
+                                            space
+                                        )
+                                )
+                                next
+
+                    else
+                        do
+                            ( c, end ) <- escape bytes (stop + 1)
+                            double bytes n start (before ++ part cursor.at stop bytes ++ c) { cursor | at = end }
+
+
+doubleStops : Bytes
+doubleStops =
+    Bytes.fromString "\"\\\n"
+
+
+{-| What is after a `\`.
+-}
+escape : Bytes -> Int -> Result Wrong ( String, Int )
+escape bytes at =
+    let
+        one text =
+            Ok ( text, at + 1 )
+    in
+    case byteAt at bytes of
+        48 ->
+            one "\u{0000}"
+
+        97 ->
+            one "\u{0007}"
+
+        98 ->
+            one "\u{0008}"
+
+        116 ->
+            one "\t"
+
+        9 ->
+            one "\t"
+
+        110 ->
+            one "\n"
+
+        118 ->
+            one "\u{000B}"
+
+        102 ->
+            one "\u{000C}"
+
+        114 ->
+            one "\u{000D}"
+
+        101 ->
+            one "\u{001B}"
+
+        32 ->
+            one " "
+
+        34 ->
+            one "\""
+
+        47 ->
+            one "/"
+
+        92 ->
+            one "\\"
+
+        78 ->
+            one "\u{0085}"
+
+        95 ->
+            one "\u{00A0}"
+
+        76 ->
+            one "\u{2028}"
+
+        80 ->
+            one "\u{2029}"
+
+        120 ->
+            hex bytes at 2
+
+        117 ->
+            utf16 bytes at
+
+        85 ->
+            hex bytes at 8
+
+        _ ->
+            Err (Wrong (at - 1) "there is no such escape")
+
+
+hex : Bytes -> Int -> Int -> Result Wrong ( String, Int )
+hex bytes at count =
+    do
+        code <- codeAt bytes at (at + 1) count
+        charOf at code (at + 1 + count)
+
+
+charOf : Int -> Int -> Int -> Result Wrong ( String, Int )
+charOf at code end =
+    if code > 0x0010FFFF || code >= 0xD800 && code < 0xE000 then
+        Err (Wrong (at - 1) "this is not a character")
+
+    else
+        Ok ( String.fromChar (Char.fromCode code), end )
+
+
+{-| JSON writes a large character as two of these.
+-}
+utf16 : Bytes -> Int -> Result Wrong ( String, Int )
+utf16 bytes at =
+    do
+        code <- codeAt bytes at (at + 1) 4
+        if code >= 0xD800 && code < 0xDC00 && byteAt (at + 5) bytes == 92 && byteAt (at + 6) bytes == 117 then
+            do
+                low <- codeAt bytes at (at + 7) 4
+                if low >= 0xDC00 && low < 0xE000 then
+                    charOf at (0x00010000 + (code - 0xD800) * 1024 + low - 0xDC00) (at + 11)
+
+                else
+                    charOf at code (at + 5)
+
+        else
+            charOf at code (at + 5)
+
+
+codeAt : Bytes -> Int -> Int -> Int -> Result Wrong Int
+codeAt bytes sign start count =
+    case Bytes.fromHex (part start (start + count) bytes) of
+        Just found ->
+            if Bytes.width found * 2 == count then
+                Ok (Bytes.toList found |> List.foldl (\byte n -> n * 256 + byte) 0)
+
+            else
+                Err (Wrong (sign - 1) ("expected " ++ String.fromInt count ++ " digits from 0 to f"))
+
+        Nothing ->
+            Err (Wrong (sign - 1) ("expected " ++ String.fromInt count ++ " digits from 0 to f"))
+
+
+
+-- TEXTS OF LINES
+
+
+{-| After `|` or `>`.
+-}
+blockScalar : Bytes -> Int -> Bool -> Gap -> Result Wrong ( String, Cursor )
+blockScalar bytes n isFolded gap =
+    let
+        ( digit, chomp, end ) =
+            header bytes 0 0 (gap.at + 1)
+
+        after_ =
+            overBlanks end bytes
+
+        next =
+            lineEnd end bytes + 1
+
+        isHeader =
+            byteAt after_ bytes == 10 || byteAt after_ bytes == 256 || byteAt after_ bytes == 35 && after_ > end
+    in
+    if not isHeader then
+        Err (Wrong end "expected the end of the line")
+
+    else if next > Bytes.width bytes then
+        Ok ( "", { at = Bytes.width bytes, line = gap.line } )
+
+    else
+        do
+            indent <- (if digit > 0 then Ok (max n 0 + digit) else indentOf bytes next (n + 1) 0)
+            let
+                lines =
+                    { text = "", breaks = 0, isFirst = True, wasMore = False }
+
+                ( all, stop ) =
+                    blockLines bytes isFolded indent lines next
+            _ <- (if byteAt (overSpaces stop bytes) bytes == 9 then Err (Wrong stop "a tab cannot indent: use spaces") else Ok ())
+            Ok
+                ( if chomp == 45 then
+                    all.text
+
+                  else if chomp == 43 then
+                    all.text
+                        ++ String.repeat
+                            (if all.isFirst then
+                                all.breaks
+
+                             else
+                                all.breaks + 1
+                            )
+                            "\n"
+
+                  else if all.isFirst then
+                    ""
+
+                  else
+                    all.text ++ "\n"
+                , { at = stop, line = stop }
+                )
+
+
+{-| `2-` or `-2`: how far it is indented, 0 if it does not say, and what to do with the ends of lines after it.
+-}
+header : Bytes -> Int -> Int -> Int -> ( Int, Int, Int )
+header bytes digit chomp at =
+    let
+        byte =
+            byteAt at bytes
+    in
+    if digit == 0 && byte >= 49 && byte <= 57 then
+        header bytes (byte - 48) chomp (at + 1)
+
+    else if chomp == 0 && (byte == 45 || byte == 43) then
+        header bytes digit byte (at + 1)
+
+    else
+        ( digit, chomp, at )
+
+
+{-| As far as the first line that is not empty, which none before may exceed.
+-}
+indentOf : Bytes -> Int -> Int -> Int -> Result Wrong Int
+indentOf bytes start least longest =
+    let
+        end =
+            overSpaces start bytes
+
+        width =
+            end - start
+    in
+    if byteAt end bytes == 10 then
+        indentOf bytes (end + 1) least (max longest width)
+
+    else if byteAt end bytes == 256 then
+        Ok (max least (max longest width))
+
+    else if width < least then
+        Ok (max least longest)
+
+    else if longest > width then
+        Err (Wrong start "an empty line before is indented more than this first one")
+
+    else
+        Ok width
+
+
+type alias Lines =
+    { text : String, breaks : Int, isFirst : Bool, wasMore : Bool }
+
+
+{-| `breaks` are the empty lines since the text, and `wasMore` is whether the last line was indented more, which keeps the ends of lines around it.
+-}
+blockLines : Bytes -> Bool -> Int -> Lines -> Int -> ( Lines, Int )
+blockLines bytes isFolded indent lines start =
+    let
+        spaces =
+            overSpaces start bytes
+
+        from =
+            min spaces (start + indent)
+
+        end =
+            lineEnd from bytes
+
+        next =
+            min (end + 1) (Bytes.width bytes)
+    in
+    if start >= Bytes.width bytes then
+        ( lines, start )
+
+    else if from == end then
+        blockLines bytes isFolded indent { lines | breaks = lines.breaks + 1 } next
+
+    else if spaces - start < indent || isMarker start start bytes then
+        ( lines, start )
+
+    else
+        let
+            isMore =
+                isBlank (byteAt from bytes)
+
+            gap =
+                if lines.isFirst then
+                    String.repeat lines.breaks "\n"
+
+                else if isFolded && not isMore && not lines.wasMore then
+                    fold lines.breaks
+
+                else
+                    String.repeat (lines.breaks + 1) "\n"
+        in
+        blockLines bytes isFolded indent { text = lines.text ++ gap ++ part from end bytes, breaks = 0, isFirst = False, wasMore = isMore } next
+
+
+
+-- IN BRACKETS
+
+
+{-| What is not plain and not in lines of its own.
+-}
+flowContent : Context -> Int -> Int -> Gap -> Result Wrong ( Content, Cursor )
+flowContent context depth n gap =
+    let
+        bytes =
+            context.bytes
+
+        start =
+            { at = gap.at + 1, line = gap.line }
+    in
+    case byteAt gap.at bytes of
+        34 ->
+            double bytes n gap.at "" start |> Result.map (Tuple.mapFirst (Scalar False))
+
+        39 ->
+            single bytes n gap.at "" start |> Result.map (Tuple.mapFirst (Scalar False))
+
+        42 ->
+            let
+                end =
+                    wordEnd start.at bytes
+            in
+            if end == start.at then
+                Err (Wrong gap.at "expected a name after `*`")
+
+            else
+                Ok ( Alias (part start.at end bytes), { start | at = end } )
+
+        91 ->
+            if depth >= deepest then
+                Err (Wrong gap.at "too many lists and mappings in each other")
+
+            else
+                flowSequence context (depth + 1) n gap.at [] False start
+
+        123 ->
+            if depth >= deepest then
+                Err (Wrong gap.at "too many lists and mappings in each other")
+
+            else
+                flowMapping context (depth + 1) n gap.at [] False start
+
+        256 ->
+            Err (Wrong gap.at "expected a value")
+
+        _ ->
+            Err (Wrong gap.at ("a value cannot begin with " ++ String.left 1 (part gap.at (gap.at + 4) bytes) ++ " unless it is in quotes"))
+
+
+{-| What comes next in brackets, which begin at `open`. Its line has to be indented by more than `n`, but for the last bracket.
+-}
+flowGap : Bytes -> Int -> Int -> Cursor -> Result Wrong Gap
+flowGap bytes n open cursor =
+    let
+        gap =
+            gapAfter bytes cursor
+
+        byte =
+            byteAt gap.at bytes
+    in
+    if isEnd bytes gap then
+        Err (Wrong open ("this `" ++ part open (open + 1) bytes ++ "` has no end"))
+
+    else if gap.isNew && gap.column <= n && not ((byte == 93 || byte == 125) && gap.column == n) then
+        Err (Wrong gap.at "this line belongs to what is in brackets and has to be indented more")
+
+    else
+        Ok gap
+
+
+{-| `needsComma` is whether one has to come before the next element.
+-}
+flowSequence : Context -> Int -> Int -> Int -> List Node -> Bool -> Cursor -> Result Wrong ( Content, Cursor )
+flowSequence context depth n open items needsComma cursor =
+    let
+        bytes =
+            context.bytes
+    in
+    do
+        gap <- flowGap bytes n open cursor
+        if byteAt gap.at bytes == 93 then
+            Ok ( Sequence items, { at = gap.at + 1, line = gap.line } )
+
+        else if needsComma then
+            if byteAt gap.at bytes == 44 then
+                flowSequence context depth n open items False { at = gap.at + 1, line = gap.line }
+
+            else
+                Err (Wrong gap.at "expected `,` or `]`")
+
+        else
+            do
+                ( key, value, end ) <- flowEntry context depth n open True gap
+                let
+                    item =
+                        case value of
+                            Just found ->
+                                { at = gap.at, tag = "", anchor = "", content = Mapping [ ( key, found ) ] }
+
+                            Nothing ->
+                                key
+                flowSequence context depth n open (List.push item items) True end
+
+
+flowMapping : Context -> Int -> Int -> Int -> List ( Node, Node ) -> Bool -> Cursor -> Result Wrong ( Content, Cursor )
+flowMapping context depth n open entries needsComma cursor =
+    let
+        bytes =
+            context.bytes
+    in
+    do
+        gap <- flowGap bytes n open cursor
+        if byteAt gap.at bytes == 125 then
+            Ok ( Mapping entries, { at = gap.at + 1, line = gap.line } )
+
+        else if needsComma then
+            if byteAt gap.at bytes == 44 then
+                flowMapping context depth n open entries False { at = gap.at + 1, line = gap.line }
+
+            else
+                Err (Wrong gap.at "expected `,` or `}`")
+
+        else
+            do
+                ( key, value, end ) <- flowEntry context depth n open False gap
+                flowMapping context depth n open (List.push ( key, Maybe.withDefault (empty end.at none) value ) entries) True end
+
+
+{-| A value, or a key and its value. In a list the key has to be in one line.
+-}
+flowEntry : Context -> Int -> Int -> Int -> Bool -> Gap -> Result Wrong ( Node, Maybe Node, Cursor )
+flowEntry context depth n open isInList gap =
+    let
+        bytes =
+            context.bytes
+
+        isExplicit =
+            isSign 63 gap.at bytes
+    in
+    do
+        start <- (if isExplicit then flowGap bytes n open { at = gap.at + 1, line = gap.line } else Ok gap)
+        ( key, cursor ) <- flowNode context depth n open start
+        next <- flowGap bytes n open cursor
+        let
+            isValue =
+                byteAt next.at bytes
+                    == 58
+                    && (isSpace (byteAt (next.at + 1) bytes) || isFlow (byteAt (next.at + 1) bytes) || isLikeJson key)
+        if not isValue then
+            Ok
+                ( key
+                , if isExplicit then
+                    Just (empty cursor.at none)
+
+                  else
+                    Nothing
+                , cursor
+                )
+
+        else if isInList && not isExplicit && next.line /= gap.line then
+            Err (Wrong gap.at "a key in a list has to be in one line")
+
+        else
+            do
+                inner <- flowGap bytes n open { at = next.at + 1, line = next.line }
+                ( value, end ) <- flowNode context depth n open inner
+                Ok ( key, Just value, if end.at == inner.at then { at = next.at + 1, line = next.line } else end )
+
+
+{-| After quotes and brackets a `:` needs no space.
+-}
+isLikeJson : Node -> Bool
+isLikeJson key =
+    case key.content of
+        Scalar isPlain _ ->
+            not isPlain
+
+        Alias _ ->
+            False
+
+        _ ->
+            True
+
+
+flowNode : Context -> Int -> Int -> Int -> Gap -> Result Wrong ( Node, Cursor )
+flowNode context depth n open gap =
+    let
+        bytes =
+            context.bytes
+    in
+    do
+        ( inner, end ) <- properties context none gap.at
+        next <- (if end == gap.at then Ok gap else flowGap bytes n open { at = end, line = gap.line })
+        let
+            node inside =
+                { at = gap.at, tag = inner.tag, anchor = inner.anchor, content = inside }
+
+            byte =
+                byteAt next.at bytes
+        if isPlainStart True next.at bytes then
+            let
+                stop =
+                    plainEnd True next.at bytes
+
+                ( text, cursor ) =
+                    plainLines bytes n True (part next.at stop bytes) { at = stop, line = next.line }
+            in
+            Ok ( node (Scalar True text), cursor )
+
+        else if byte == 58 || end /= gap.at && (byte == 44 || byte == 93 || byte == 125) || byte == 93 || byte == 125 || byte == 44 && byteAt (gap.at - 1) bytes == 58 then
+            Ok ( node (Scalar True ""), { at = end, line = gap.line } )
+
+        else
+            do
+                ( inside, cursor ) <- flowContent context depth n next
+                if inner /= none && isAlias inside then
+                    Err (Wrong gap.at "an alias has no tag or anchor of its own")
+
+                else
+                    Ok ( node inside, cursor )

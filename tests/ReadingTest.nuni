@@ -1,0 +1,109 @@
+module ReadingTest exposing (shared)
+
+import Expect
+import File
+import Json
+import Json.Decode exposing (Decoder)
+import Path
+import Task
+import Test exposing (Test, task)
+import Yaml.Reading as Reading exposing (Content(..), Node, Wrong(..))
+
+
+{-| The cases of <https://github.com/yaml/yaml-test-suite>, with what a reader has to see in each.
+-}
+shared : Test
+shared =
+    task "the cases that readers share" <|
+        do
+            text <- File.read (Path.from "tests/yaml-test-suite.json") |> Task.mapError File.errorToString
+            all <- Json.Decode.decodeString (Json.Decode.list caseOf) text |> Result.mapError Json.errorToString |> Task.fromResult
+            Task.succeed (Expect.equal ( 402, [] ) ( List.length all, List.filterMap wrong all ))
+
+
+type alias Case =
+    { name : String, text : String, events : Maybe String }
+
+
+caseOf : Decoder Case
+caseOf =
+    Json.Decode.map3 Case
+        (Json.Decode.field "name" Json.Decode.string)
+        (Json.Decode.field "text" Json.Decode.string)
+        (Json.Decode.field "events" (Json.Decode.nullable Json.Decode.string))
+
+
+wrong : Case -> Maybe String
+wrong { name, text, events } =
+    case ( Reading.documents text, events ) of
+        ( Ok nodes, Just expected ) ->
+            let
+                got =
+                    nodes |> List.concatMap (\node -> "+DOC" :: eventsOf node) |> String.join "\n"
+            in
+            if got == expected then
+                Nothing
+
+            else
+                Just (name ++ "\n" ++ text ++ "--- want\n" ++ expected ++ "\n--- got\n" ++ got)
+
+        ( Ok nodes, Nothing ) ->
+            Just (name ++ "\n" ++ text ++ "--- has to be wrong, got\n" ++ String.join "\n" (List.concatMap eventsOf nodes))
+
+        ( Err (Wrong at why), Just expected ) ->
+            Just (name ++ "\n" ++ text ++ "--- error " ++ String.fromInt at ++ " " ++ why ++ "\n--- want\n" ++ expected)
+
+        ( Err _, Nothing ) ->
+            Nothing
+
+
+eventsOf : Node -> List String
+eventsOf { tag, anchor, content } =
+    let
+        named =
+            (if anchor == "" then
+                ""
+
+             else
+                " &" ++ anchor
+            )
+                ++
+                    (if tag == "" then
+                        ""
+
+                     else
+                        " <" ++ tag ++ ">"
+                    )
+    in
+    case content of
+        Scalar isPlain text ->
+            [ "=VAL"
+                ++ named
+                ++
+                    (if isPlain then
+                        " :"
+
+                     else
+                        " \""
+                    )
+                ++ escaped text
+            ]
+
+        Sequence items ->
+            ("+SEQ" ++ named) :: List.concatMap eventsOf items ++ [ "-SEQ" ]
+
+        Mapping entries ->
+            ("+MAP" ++ named) :: List.concatMap (\( key, value ) -> eventsOf key ++ eventsOf value) entries ++ [ "-MAP" ]
+
+        Alias name ->
+            [ "=ALI *" ++ name ]
+
+
+escaped : String -> String
+escaped text =
+    text
+        |> String.replace "\\" "\\\\"
+        |> String.replace "\n" "\\n"
+        |> String.replace "\t" "\\t"
+        |> String.replace "\u{0008}" "\\b"
+        |> String.replace "\u{000D}" "\\r"

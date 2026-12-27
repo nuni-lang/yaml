@@ -1,0 +1,387 @@
+module Yaml.Tree exposing (Tree(..), plain, toValue, trees)
+
+{-| What a text means: each alias is what it stands for, and plain texts are numbers and the like, as the core schema of YAML 1.2 has it.
+-}
+
+import Dict exposing (Dict)
+import Set exposing (Set)
+import Yaml.Reading as Reading exposing (Content(..), Node, Wrong(..))
+import Yaml.Value as Value exposing (Value)
+
+
+{-| A `Leaf` has the text as it was written too: for a field that is a `String`, `1.10` is that and not a number.
+-}
+type Tree
+    = Leaf Value String
+    | Items (List Tree)
+    | Fields (List ( String, Tree ))
+
+
+{-| The anchors so far, with how much is in them, and how much all is. An alias counts as what it stands for: a few lines could be billions of values.
+-}
+type alias State =
+    { anchors : Dict String ( Tree, Int ), size : Int, most : Int }
+
+
+trees : String -> Result Wrong (List Tree)
+trees text =
+    do
+        nodes <- Reading.documents text
+        treesFrom nodes [] { anchors = Dict.empty, size = 0, most = 1000000 + 10 * String.length text }
+
+
+treesFrom : List Node -> List Tree -> State -> Result Wrong (List Tree)
+treesFrom nodes before state =
+    case nodes of
+        [] ->
+            Ok before
+
+        node :: rest ->
+            do
+                ( tree, next ) <- treeOf node { state | anchors = Dict.empty }
+                treesFrom rest (List.push tree before) next
+
+
+treeOf : Node -> State -> Result Wrong ( Tree, State )
+treeOf node state =
+    case node.content of
+        Alias name ->
+            case Dict.get name state.anchors of
+                Just ( tree, size ) ->
+                    if state.size + size > state.most then
+                        Err (Wrong node.at "too much comes from aliases")
+
+                    else
+                        Ok ( tree, { state | size = state.size + size } )
+
+                Nothing ->
+                    Err (Wrong node.at ("there is no `&" ++ name ++ "` before this"))
+
+        Scalar isPlain text ->
+            do
+                value <- valueOf node.at node.tag isPlain text
+                Ok (anchored node state.size (Leaf value text) { state | size = state.size + 1 })
+
+        Sequence nodes ->
+            if isTag "map" node || isTagOfLeaf node then
+                Err (Wrong node.at "this is a list, and its tag says something else")
+
+            else
+                do
+                    ( items, next ) <- itemsOf nodes [] { state | size = state.size + 1 }
+                    Ok (anchored node state.size (Items items) next)
+
+        Mapping entries ->
+            if isTag "seq" node || isTagOfLeaf node then
+                Err (Wrong node.at "this is a mapping, and its tag says something else")
+
+            else
+                do
+                    ( ( fields, merged ), next ) <- fieldsOf entries Set.empty [] [] { state | size = state.size + 1 }
+                    ( all, last ) <- (if List.isEmpty merged then Ok ( fields, next ) else withMerged node.at merged fields next)
+                    Ok (anchored node state.size (Fields all) last)
+
+
+anchored : Node -> Int -> Tree -> State -> ( Tree, State )
+anchored node sizeBefore tree state =
+    if node.anchor == "" then
+        ( tree, state )
+
+    else
+        ( tree, { state | anchors = Dict.insert node.anchor ( tree, state.size - sizeBefore ) state.anchors } )
+
+
+itemsOf : List Node -> List Tree -> State -> Result Wrong ( List Tree, State )
+itemsOf nodes before state =
+    case nodes of
+        [] ->
+            Ok ( before, state )
+
+        node :: rest ->
+            do
+                ( tree, next ) <- treeOf node state
+                itemsOf rest (List.push tree before) next
+
+
+{-| The fields, and those that `<<` adds.
+-}
+fieldsOf : List ( Node, Node ) -> Set String -> List ( String, Tree ) -> List Tree -> State -> Result Wrong ( ( List ( String, Tree ), List Tree ), State )
+fieldsOf entries names before merged state =
+    case entries of
+        [] ->
+            Ok ( ( before, merged ), state )
+
+        ( key, node ) :: rest ->
+            do
+                ( name, first ) <- treeOf key state
+                ( tree, next ) <- treeOf node first
+                case name of
+                    Leaf _ text ->
+                        if text == "<<" && key.content == Scalar True text && key.tag == "" then
+                            case tree of
+                                Items all ->
+                                    fieldsOf rest names before (merged ++ all) next
+
+                                _ ->
+                                    fieldsOf rest names before (List.push tree merged) next
+
+                        else if Set.member text names then
+                            Err (Wrong key.at ("a second `" ++ text ++ "` in the same mapping"))
+
+                        else
+                            fieldsOf rest (Set.insert text names) (List.push ( text, tree ) before) merged next
+
+                    _ ->
+                        Err (Wrong key.at "a key has to be a text or a number")
+
+
+{-| The fields of other mappings, of which the first that has a name counts.
+-}
+withMerged : Int -> List Tree -> List ( String, Tree ) -> State -> Result Wrong ( List ( String, Tree ), State )
+withMerged at merged fields state =
+    mergedFrom at merged (List.map Tuple.first fields |> Set.fromList) fields state
+
+
+mergedFrom : Int -> List Tree -> Set String -> List ( String, Tree ) -> State -> Result Wrong ( List ( String, Tree ), State )
+mergedFrom at merged names fields state =
+    case merged of
+        [] ->
+            Ok ( fields, state )
+
+        (Fields more) :: rest ->
+            let
+                new =
+                    List.filter (\( name, _ ) -> not (Set.member name names)) more
+
+                size =
+                    state.size + List.length more
+            in
+            if size > state.most then
+                Err (Wrong at "too much comes from aliases")
+
+            else
+                mergedFrom at rest (List.foldl (\( name, _ ) all -> Set.insert name all) names new) (fields ++ new) { state | size }
+
+        _ ->
+            Err (Wrong at "`<<` can only add a mapping, or a list of them")
+
+
+
+-- TAGS
+
+
+isTag : String -> Node -> Bool
+isTag name node =
+    node.tag == "tag:yaml.org,2002:" ++ name
+
+
+isTagOfLeaf : Node -> Bool
+isTagOfLeaf node =
+    node.tag /= "" && List.any (\name -> isTag name node) [ "str", "int", "float", "bool", "null" ]
+
+
+{-| Tags of a program's own say nothing here.
+-}
+valueOf : Int -> String -> Bool -> String -> Result Wrong Value
+valueOf at tag isPlain text =
+    if tag == "" then
+        Ok
+            (if isPlain then
+                plain text
+
+             else
+                Value.String text
+            )
+
+    else
+        let
+            found =
+                plain text
+
+            other what =
+                Err (Wrong at ("the tag says this is " ++ what))
+        in
+        case ( tag, found ) of
+            ( "tag:yaml.org,2002:int", Value.Int _ ) ->
+                Ok found
+
+            ( "tag:yaml.org,2002:int", _ ) ->
+                other "an integer"
+
+            ( "tag:yaml.org,2002:float", Value.Float _ ) ->
+                Ok found
+
+            ( "tag:yaml.org,2002:float", Value.Int n ) ->
+                Ok (Value.Float (toFloat n))
+
+            ( "tag:yaml.org,2002:float", _ ) ->
+                other "a number"
+
+            ( "tag:yaml.org,2002:bool", Value.Bool _ ) ->
+                Ok found
+
+            ( "tag:yaml.org,2002:bool", _ ) ->
+                other "true or false"
+
+            ( "tag:yaml.org,2002:null", Value.Null ) ->
+                Ok found
+
+            ( "tag:yaml.org,2002:null", _ ) ->
+                other "nothing"
+
+            ( "tag:yaml.org,2002:seq", _ ) ->
+                other "a list"
+
+            ( "tag:yaml.org,2002:map", _ ) ->
+                other "a mapping"
+
+            _ ->
+                if isPlain && String.startsWith "!" tag && tag /= "!" then
+                    Ok found
+
+                else
+                    Ok (Value.String text)
+
+
+
+-- PLAIN TEXTS
+
+
+{-| What a text without quotes is.
+-}
+plain : String -> Value
+plain text =
+    case String.uncons text of
+        Nothing ->
+            Value.Null
+
+        Just ( c, rest ) ->
+            if Char.isDigit c || c == '-' || c == '+' || c == '.' then
+                number c rest text
+
+            else if c == '~' || c == 'n' || c == 'N' || c == 't' || c == 'T' || c == 'f' || c == 'F' then
+                word text
+
+            else
+                Value.String text
+
+
+word : String -> Value
+word text =
+    case text of
+        "~" ->
+            Value.Null
+
+        "null" ->
+            Value.Null
+
+        "Null" ->
+            Value.Null
+
+        "NULL" ->
+            Value.Null
+
+        "true" ->
+            Value.Bool True
+
+        "True" ->
+            Value.Bool True
+
+        "TRUE" ->
+            Value.Bool True
+
+        "false" ->
+            Value.Bool False
+
+        "False" ->
+            Value.Bool False
+
+        "FALSE" ->
+            Value.Bool False
+
+        _ ->
+            Value.String text
+
+
+number : Char -> String -> String -> Value
+number c rest text =
+    let
+        unsigned =
+            if c == '-' || c == '+' then
+                rest
+
+            else
+                text
+
+        float () =
+            case String.toFloat text of
+                Just x ->
+                    Value.Float x
+
+                Nothing ->
+                    Value.String text
+    in
+    if unsigned /= "" && String.all Char.isDigit unsigned then
+        case String.toInt text of
+            Just n ->
+                Value.Int n
+
+            Nothing ->
+                float ()
+
+    else if List.member unsigned [ ".inf", ".Inf", ".INF" ] then
+        Value.Float
+            (if c == '-' then
+                -1 / 0
+
+             else
+                1 / 0
+            )
+
+    else if List.member text [ ".nan", ".NaN", ".NAN" ] then
+        Value.Float (0 / 0)
+
+    else if String.startsWith "0x" text || String.startsWith "0o" text then
+        digits (if String.startsWith "0x" text then 16 else 8) (String.dropLeft 2 text) |> Maybe.map Value.Int |> Maybe.withDefault (Value.String text)
+
+    else if String.all (\one -> Char.isDigit one || one == '.' || one == 'e' || one == 'E' || one == '-' || one == '+') unsigned && String.any Char.isDigit unsigned then
+        float ()
+
+    else
+        Value.String text
+
+
+{-| Up to 60 bits.
+-}
+digits : Int -> String -> Maybe Int
+digits base text =
+    let
+        valueOfDigit c =
+            if Char.isDigit c then
+                Char.toCode c - 48
+
+            else
+                Char.toCode (Char.toLower c) - 87
+    in
+    if text /= "" && String.length text <= 15 && String.all (\c -> Char.isHexDigit c && valueOfDigit c < base) text then
+        Just (String.foldl (\c n -> n * base + valueOfDigit c) 0 text)
+
+    else
+        Nothing
+
+
+
+-- OF ANY SHAPE
+
+
+toValue : Tree -> Value
+toValue tree =
+    case tree of
+        Leaf value _ ->
+            value
+
+        Items items ->
+            Value.List (List.map toValue items)
+
+        Fields fields ->
+            Value.Mapping (List.map (Tuple.mapSecond toValue) fields)

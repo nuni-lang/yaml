@@ -1,0 +1,299 @@
+module YamlTest exposing (any, limits, meaning, shared, types, writing)
+
+import Codec exposing (Decode, Encode)
+import Dict exposing (Dict)
+import Expect exposing (Expectation)
+import File
+import Instant exposing (Instant)
+import Json
+import Json.Decode exposing (Decoder)
+import Path
+import Task
+import Test exposing (Test, describe, task, test)
+import Yaml
+import Yaml.Value as Value exposing (Value(..))
+
+
+{-| The values of the cases of <https://github.com/yaml/yaml-test-suite>, which are the same when written and read again.
+-}
+shared : Test
+shared =
+    task "the cases that readers share" <|
+        do
+            text <- File.read (Path.from "tests/yaml-test-suite.json") |> Task.mapError File.errorToString
+            all <- Json.Decode.decodeString (Json.Decode.list caseOf) text |> Result.mapError Json.errorToString |> Task.fromResult
+            let
+                known =
+                    List.filter (\one -> one.want /= Nothing) all
+            Task.succeed (Expect.equal ( 279, [] ) ( List.length known, List.filterMap wrong known ))
+
+
+type alias Case =
+    { name : String, text : String, want : Maybe (List Tagged) }
+
+
+type Tagged
+    = One String
+    | Many (List Tagged)
+    | Fields (List ( String, Tagged ))
+
+
+caseOf : Decoder Case
+caseOf =
+    Json.Decode.map3 Case
+        (Json.Decode.field "name" Json.Decode.string)
+        (Json.Decode.field "text" Json.Decode.string)
+        (Json.Decode.maybe (Json.Decode.field "json" (Json.Decode.list tagged)))
+
+
+tagged : Decoder Tagged
+tagged =
+    Json.Decode.oneOf
+        [ Json.Decode.map (\text -> One (String.toFloat text |> Maybe.map String.fromFloat |> Maybe.withDefault text)) Json.Decode.string
+        , Json.Decode.map Many (Json.Decode.list (Json.Decode.lazy (\_ -> tagged)))
+        , Json.Decode.map Fields (Json.Decode.keyValuePairs (Json.Decode.lazy (\_ -> tagged)) |> Json.Decode.map (List.sortBy Tuple.first))
+        ]
+
+
+tag : Value -> Tagged
+tag value =
+    case value of
+        Null ->
+            One "null"
+
+        Bool True ->
+            One "true"
+
+        Bool False ->
+            One "false"
+
+        Int n ->
+            One (String.fromInt n)
+
+        Float x ->
+            One (String.fromFloat x)
+
+        String text ->
+            One ("'" ++ text)
+
+        List items ->
+            Many (List.map tag items)
+
+        Mapping entries ->
+            Fields (List.map (Tuple.mapSecond tag) entries |> List.sortBy Tuple.first)
+
+
+wrong : Case -> Maybe String
+wrong { name, text, want } =
+    case Yaml.toValues text of
+        Ok values ->
+            let
+                written =
+                    values |> List.map Yaml.fromValue
+            in
+            if Just (List.map tag values) /= want then
+                Just (name ++ "\n" ++ text ++ "--- want " ++ Debug.toString want ++ "\n--- got " ++ Debug.toString values)
+
+            else if List.map Yaml.toValue written /= List.map Ok values then
+                Just (name ++ " written\n" ++ String.join "---\n" written ++ Debug.toString values)
+
+            else
+                Nothing
+
+        Err error ->
+            Just (name ++ "\n" ++ text ++ "--- " ++ Yaml.errorToString error)
+
+
+type alias Service =
+    { image : String, ports : List Int, command : Maybe String, limit : Maybe Float }
+
+
+type Size
+    = Small
+    | Of Int
+    deriving (Decode, Encode)
+
+
+failure : Result Yaml.Error a -> Expectation
+failure result =
+    case result of
+        Err _ ->
+            Expect.pass
+
+        Ok _ ->
+            Expect.fail "it was read"
+
+
+message : String -> String
+message text =
+    case Yaml.toValue text of
+        Err error ->
+            Yaml.errorToString error
+
+        Ok value ->
+            Debug.toString value
+
+
+services : String -> Result Yaml.Error (Dict String Service)
+services =
+    Yaml.decode
+
+
+texts : String -> Result Yaml.Error (Dict String String)
+texts =
+    Yaml.decode
+
+
+instant : String -> Result Yaml.Error Instant
+instant =
+    Yaml.decode
+
+
+types : Test
+types =
+    describe "decode"
+        [ test "a file of services" <|
+            \_ ->
+                Yaml.decode """
+web:
+  image: nginx:1.10
+  ports: [80, 443]
+  limit: 2
+db:
+  image: "postgres"
+  ports:
+  - 5432
+  command: |
+    run
+      this
+"""
+                    |> Expect.equal
+                        (Ok
+                            (Dict.fromList
+                                [ ( "web", { image = "nginx:1.10", ports = [ 80, 443 ], command = Nothing, limit = Just 2 } )
+                                , ( "db", { image = "postgres", ports = [ 5432 ], command = Just "run\n  this\n", limit = Nothing } )
+                                ]
+                            )
+                        )
+        , test "a string is what was written" <|
+            \_ ->
+                Yaml.decode "[1.10, no, true, 012, 1e3, 2026-01-02, 'x', ~x]"
+                    |> Expect.equal (Ok [ "1.10", "no", "true", "012", "1e3", "2026-01-02", "x", "~x" ])
+        , test "a date" <|
+            \_ -> instant "2026-01-02T03:04:05Z" |> Result.map Instant.toIso |> Expect.equal (Ok "2026-01-02T03:04:05Z")
+        , test "types of one's own" <|
+            \_ -> Yaml.decode "- Small\n- Of: 3\n" |> Expect.equal (Ok [ Small, Of 3 ])
+        , test "where it is something else" <|
+            \_ ->
+                services "a:\n  image: x\n  ports: [1, b]\n"
+                    |> Result.mapError Yaml.errorToString
+                    |> Expect.equal (Err "a.ports[1]: expected an integer, but this is a string")
+        , test "nothing is no string" <|
+            \_ -> texts "a:\n" |> Result.mapError Yaml.errorToString |> Expect.equal (Err "a: expected a string, but this is nothing")
+        , test "all documents" <|
+            \_ -> Yaml.decodeAll "1\n---\n2\n...\n---\n3" |> Expect.equal (Ok [ 1, 2, 3 ])
+        , test "one of more" <|
+            \_ -> texts "1\n---\n2" |> Result.mapError Yaml.errorToString |> Expect.equal (Err "expected one document, but there are 2")
+        ]
+
+
+meaning : Test
+meaning =
+    describe "what a text means"
+        [ test "numbers" <|
+            \_ ->
+                Yaml.toValue "[0, -1, +12, 007, 0o17, 0xfF, 1., .5, -1.5e3, .inf, -.INF, 99999999999999999999]"
+                    |> Expect.equal (Ok (List [ Int 0, Int -1, Int 12, Int 7, Int 15, Int 255, Float 1, Float 0.5, Float -1500, Float (1 / 0), Float (-1 / 0), Float 1.0e20 ]))
+        , test "no numbers" <|
+            \_ ->
+                Yaml.toValue "[1_000, 0o8, 0x, 1:20, 1.2.3, '1', --1, +, ., 1e, 0b1, .infx]"
+                    |> Expect.equal (Yaml.toValue "['1_000', '0o8', '0x', '1:20', '1.2.3', '1', '--1', '+', '.', '1e', '0b1', '.infx']")
+        , test "words" <|
+            \_ ->
+                Yaml.toValue "[~, null, NULL, True, FALSE, yes, nO, tRue]"
+                    |> Expect.equal (Ok (List [ Null, Null, Null, Bool True, Bool False, String "yes", String "nO", String "tRue" ]))
+        , test "tags" <|
+            \_ ->
+                Yaml.toValue "[!!str 1, !!float 1, ! 1, !mine 1, !!int '1']"
+                    |> Expect.equal (Ok (List [ String "1", Float 1, String "1", Int 1, Int 1 ]))
+        , test "a tag that is not so" <| \_ -> failure (Yaml.toValue "!!int x")
+        , test "aliases" <|
+            \_ -> Yaml.toValue "a: &x [1]\nb: *x\n" |> Expect.equal (Ok (Mapping [ ( "a", List [ Int 1 ] ), ( "b", List [ Int 1 ] ) ]))
+        , test "an alias of what comes later" <| \_ -> message "a: *x\nb: &x 1" |> Expect.equal "line 1, column 4: there is no `&x` before this"
+        , test "an alias in itself" <| \_ -> failure (Yaml.toValue "&x [*x]")
+        , test "an alias of another document" <| \_ -> failure (Yaml.toValues "&x 1\n--- *x\n")
+        , test "a mapping added to another" <|
+            \_ ->
+                Yaml.toValue "a: &a {x: 1, y: 2}\nb: &b {y: 3, z: 4}\nc:\n  <<: [*a, *b]\n  x: 0\n"
+                    |> Result.map (Value.get [ "c" ])
+                    |> Expect.equal (Ok (Just (Mapping [ ( "x", Int 0 ), ( "y", Int 2 ), ( "z", Int 4 ) ])))
+        , test "a key twice" <| \_ -> message "a: 1\nb: 2\na: 3\n" |> Expect.equal "line 3, column 1: a second `a` in the same mapping"
+        , test "a key that is a list" <| \_ -> message "? [a]\n: b" |> Expect.equal "line 1, column 3: a key has to be a text or a number"
+        , test "a tab" <| \_ -> message "a:\n\tb: 1" |> Expect.equal "line 2, column 2: a tab cannot indent: use spaces"
+        , test "ends of lines of Windows" <| \_ -> Yaml.toValue "a:\r\n  - b\r\n" |> Expect.equal (Ok (Mapping [ ( "a", List [ String "b" ] ) ]))
+        , test "a bracket below its key" <| \_ -> Yaml.toValue "a: [\n  1\n]\nb: {\n  c: 2,\n}\n" |> Expect.equal (Yaml.toValue "{a: [1], b: {c: 2}}")
+        , test "a large character as JSON writes it" <| \_ -> Yaml.toValue "\"\\ud83d\\ude00\"" |> Expect.equal (Ok (String "😀"))
+        , test "lines at the end of a text without one" <|
+            \_ -> Yaml.toValues "- |\n a\n- |+\n a" |> Expect.equal (Ok [ List [ String "a\n", String "a\n" ] ])
+        , test "nothing" <| \_ -> Yaml.toValue "# nothing\n" |> Expect.equal (Ok Null)
+        ]
+
+
+writing : Test
+writing =
+    describe "encode"
+        [ test "a file of services" <|
+            \_ ->
+                Yaml.encode [ { image = "a:b", ports = [ 1, 2 ], command = Just "x\ny\n", limit = Just 1.0 }, { image = "no", ports = [], command = Nothing, limit = Nothing } ]
+                    |> Expect.equal "- command: |\n    x\n    y\n  image: a:b\n  limit: 1.0\n  ports:\n    - 1\n    - 2\n- command: null\n  image: \"no\"\n  limit: null\n  ports: []\n"
+        , test "lists in lists" <|
+            \_ -> Yaml.encode [ [ [ 1 ], [ 2, 3 ] ], [], [ [] ] ] |> Expect.equal "- - - 1\n  - - 2\n    - 3\n- []\n- - []\n"
+        , test "types of one's own" <| \_ -> Yaml.encode [ Small, Of 3 ] |> Expect.equal "- Small\n- Of: 3\n"
+        , test "texts stay what they are" <|
+            \_ ->
+                let
+                    all =
+                        [ "", " ", "a ", " a", "null", "~", "1", "1.5", "-", "- a", "a: b", "a:", "a #b", "#a", "a#b", "&a", "*a", "!a", "|", ">", "%a", "@a", "`a", "'a'", "\"a\"", "[a", "{a", "a, b", "a]", "?", "? a", "---", "...", "---\na", "a\n---\nb", "a\nb", "a\n", "a\n\n", "\n", "\na", " a\nb", "a\n b\n", "a\n\nb", "a\n \nb", "a\n\t\n", "\ta\nb", "a\u{000D}\nb", "a\tb", "\u{0000}\u{007F}\u{0085}\u{2028}\u{FEFF}", "é", "😀", "\\", "a\\b", "<<", "=", "yes", "On", "0x1", "1:20", "2026-01-02", ".inf", "a: \nb", "# a\nb" ]
+                in
+                ( Yaml.decode (Yaml.encode all), Yaml.decode (Yaml.encode (List.map (\text -> Dict.fromList [ ( text, text ) ]) all)), List.map (\text -> Yaml.decode (Yaml.encode text)) all )
+                    |> Expect.equal ( Ok all, Ok (List.map (\text -> Dict.fromList [ ( text, text ) ]) all), List.map Ok all )
+        , test "as values too" <|
+            \_ ->
+                let
+                    values =
+                        List [ Null, Bool True, Int -3, Float 2, Float 1.0e300, Float (1 / 0), String "3", String "true", String "0o7", Mapping [], List [ Mapping [ ( "a", List [] ), ( "1", Null ) ] ] ]
+                in
+                Yaml.toValue (Yaml.fromValue values) |> Expect.equal (Ok values)
+        ]
+
+
+any : Test
+any =
+    test "get" <|
+        \_ -> Yaml.toValue "a: {b: 1}" |> Result.map (\value -> ( Value.get [ "a", "b" ] value, Value.get [ "a", "c" ] value )) |> Expect.equal (Ok ( Just (Int 1), Nothing ))
+
+
+limits : Test
+limits =
+    describe "much of something"
+        [ test "aliases of aliases" <|
+            \_ ->
+                List.range 1 30
+                    |> List.map (\i -> "a" ++ String.fromInt i ++ ": &a" ++ String.fromInt i ++ " [" ++ String.join "," (List.repeat 9 ("*a" ++ String.fromInt (i - 1))) ++ "]\n")
+                    |> String.concat
+                    |> (\text -> failure (Yaml.toValue ("a0: &a0 x\n" ++ text)))
+        , test "mappings added to each other" <|
+            \_ ->
+                let
+                    large =
+                        List.range 1 3000 |> List.map (\i -> "  k" ++ String.fromInt i ++ ": 1\n") |> String.concat
+                in
+                failure (Yaml.toValue ("a: &a\n" ++ large ++ String.concat (List.map (\i -> "b" ++ String.fromInt i ++ ": {<<: *a}\n") (List.range 1 3000))))
+        , test "brackets" <| \_ -> failure (Yaml.toValue (String.repeat 100000 "["))
+        , test "lists in lists" <| \_ -> failure (Yaml.toValue (String.repeat 100000 "- "))
+        , test "keys in keys" <| \_ -> failure (Yaml.toValue (String.repeat 100000 "? "))
+        , test "deep is right" <| \_ -> Expect.ok (Yaml.toValue (String.repeat 400 "[" ++ String.repeat 400 "]"))
+        , test "quotes without an end" <| \_ -> failure (Yaml.toValue (String.repeat 100000 "\"a\n"))
+        , test "empty lines" <| \_ -> Expect.ok (Yaml.toValue ("a\n" ++ String.repeat 100000 "\n" ++ "b"))
+        , test "documents" <| \_ -> Yaml.toValues (String.repeat 20000 "---\n") |> Result.map List.length |> Expect.equal (Ok 20000)
+        ]
