@@ -91,15 +91,11 @@ typed one =
 
 mismatch : Problem -> Error
 mismatch problem =
-    case String.split ": " (Codec.problemToString problem) of
-        [ reason ] ->
-            Mismatch { path = "", reason }
-
-        path :: rest ->
-            Mismatch { path, reason = String.join ": " rest }
-
-        [] ->
-            Mismatch { path = "", reason = "" }
+    let
+        { path, reason } =
+            Codec.problemParts problem
+    in
+    Mismatch { path, reason }
 
 
 {-| The text of a value.
