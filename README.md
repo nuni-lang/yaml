@@ -36,9 +36,8 @@ A plain text is what the type asks for: a `String` that is written as `1.10`, `n
 
 All of it: `nuni doc Yaml` and `nuni doc Yaml.Value`.
 
-## Where it is made
+## Status
 
-This repository is written from [`packages/yaml`](https://github.com/nuni-lang/nuni/tree/master/packages/yaml) of nuni, where its issues and
-changes belong. nuni is an alpha version, so both may change.
+nuni is an alpha version, so both the language and this package may change.
 
-`tests/yaml-test-suite.json` is made of that suite, under [its licence](tests/yaml-test-suite-LICENSE). It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
+It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
