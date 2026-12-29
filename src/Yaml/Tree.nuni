@@ -17,10 +17,10 @@ type Tree
     | Fields (List ( String, Tree ))
 
 
-{-| The anchors so far, with how much is in them, and how much all is. An alias counts as what it stands for: a few lines could be billions of values.
+{-| The anchors so far, with how much is in them and how much was before them, and how much all is. An alias counts as what it stands for: a few lines could be billions of values.
 -}
 type alias State =
-    { anchors : Dict String ( Tree, Int ), size : Int, most : Int }
+    { anchors : Dict String { tree : Tree, inside : Int, before : Int }, size : Int, most : Int }
 
 
 trees : String -> Result Wrong (List Tree)
@@ -47,12 +47,12 @@ treeOf node state =
     case node.content of
         Alias name ->
             case Dict.get name state.anchors of
-                Just ( tree, size ) ->
-                    if state.size + size > state.most then
+                Just { tree, inside } ->
+                    if state.size + inside > state.most then
                         Err (Wrong node.at "too much comes from aliases")
 
                     else
-                        Ok ( tree, { state | size = state.size + size } )
+                        Ok ( tree, { state | size = state.size + inside } )
 
                 Nothing ->
                     Err (Wrong node.at ("there is no `&" ++ name ++ "` before this"))
@@ -82,13 +82,15 @@ treeOf node state =
                     Ok (anchored node state.size (Fields all) last)
 
 
+{-| The last that began with a name has it, which can be one inside of this.
+-}
 anchored : Node -> Int -> Tree -> State -> ( Tree, State )
 anchored node sizeBefore tree state =
-    if node.anchor == "" then
+    if node.anchor == "" || Maybe.withDefault False (Dict.get node.anchor state.anchors |> Maybe.map (\other -> other.before > sizeBefore)) then
         ( tree, state )
 
     else
-        ( tree, { state | anchors = Dict.insert node.anchor ( tree, state.size - sizeBefore ) state.anchors } )
+        ( tree, { state | anchors = Dict.insert node.anchor { tree, inside = state.size - sizeBefore, before = sizeBefore } state.anchors } )
 
 
 itemsOf : List Node -> List Tree -> State -> Result Wrong ( List Tree, State )

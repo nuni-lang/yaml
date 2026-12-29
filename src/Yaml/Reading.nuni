@@ -240,8 +240,11 @@ ended bytes { at, line } =
         gap =
             gapAfter bytes { at = at + 3, line }
     in
-    if gap.isNew || byteAt gap.at bytes == 256 then
+    if gap.isNew then
         Ok { at = gap.line, line = gap.line }
+
+    else if byteAt gap.at bytes == 256 then
+        Ok { at = gap.at, line = gap.line }
 
     else
         Err (Wrong gap.at "nothing else can be in the line of a `...`")
@@ -1258,7 +1261,7 @@ indentOf bytes start least longest =
     else if byteAt end bytes == 256 then
         Ok (max least (max longest width))
 
-    else if width < least then
+    else if width < least || isMarker start start bytes then
         Ok (max least longest)
 
     else if longest > width then
