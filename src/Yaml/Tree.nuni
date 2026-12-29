@@ -271,34 +271,13 @@ plain text =
 word : String -> Value
 word text =
     case text of
-        "~" ->
+        "~" | "null" | "Null" | "NULL" ->
             Value.Null
 
-        "null" ->
-            Value.Null
-
-        "Null" ->
-            Value.Null
-
-        "NULL" ->
-            Value.Null
-
-        "true" ->
+        "true" | "True" | "TRUE" ->
             Value.Bool True
 
-        "True" ->
-            Value.Bool True
-
-        "TRUE" ->
-            Value.Bool True
-
-        "false" ->
-            Value.Bool False
-
-        "False" ->
-            Value.Bool False
-
-        "FALSE" ->
+        "false" | "False" | "FALSE" ->
             Value.Bool False
 
         _ ->

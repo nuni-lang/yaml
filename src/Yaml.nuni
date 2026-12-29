@@ -433,10 +433,7 @@ instance Writer Stack where
 fromValue : Value -> String
 fromValue value =
     case value of
-        Value.List (_ :: _) ->
-            write 0 True value ""
-
-        Value.Mapping (_ :: _) ->
+        Value.List (_ :: _) | Value.Mapping (_ :: _) ->
             write 0 True value ""
 
         _ ->
@@ -523,10 +520,7 @@ margin indent isThere =
 isEmpty : Value -> Bool
 isEmpty value =
     case value of
-        Value.List (_ :: _) ->
-            False
-
-        Value.Mapping (_ :: _) ->
+        Value.List (_ :: _) | Value.Mapping (_ :: _) ->
             False
 
         _ ->
